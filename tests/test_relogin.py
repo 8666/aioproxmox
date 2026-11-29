@@ -222,3 +222,77 @@ async def test_a_login_another_request_has_made_is_not_repeated():
     await pve.auth.relogin(stale_ticket="t1")
 
     session.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_one_time_code_itself_is_sent():
+    """The second step of a two-factor login carries the code, not True.
+
+    `ProxmoxVE` handed the auth `bool(otp)`, so the second step sent
+    "totp:True" and two-factor login never worked.
+    """
+    session = AsyncMock(spec=aiohttp.ClientSession)
+    first = _response(
+        200, {"ticket": "half", "CSRFPreventionToken": "c1", "NeedTFA": 1}
+    )
+    second = _response(200, {"ticket": "t1", "CSRFPreventionToken": "c1"})
+    session.post.return_value.__aenter__.side_effect = [first, second]
+    pve = ProxmoxVE(
+        session=session,
+        host="192.0.2.1",
+        user="root@pam",
+        password="secret",
+        otp="123456",
+    )
+
+    await pve.auth.async_init()
+
+    assert session.post.call_args_list[1].kwargs["data"]["password"] == "totp:123456"
+    assert pve.auth.pve_auth_ticket == "t1"
+
+
+def _two_factor_client() -> tuple[ProxmoxVE, AsyncMock]:
+    """Return a client logged in with a one-time code."""
+    pve, session = _client_with_session()
+    assert isinstance(pve.auth, ProxmoxHTTPAuth)
+    pve.auth.otp = "123456"
+    return pve, session
+
+
+@pytest.mark.asyncio
+async def test_a_401_with_two_factor_login_is_final():
+    """A spent one-time code is not sent again; the 401 is the answer."""
+    pve, session = _two_factor_client()
+    session.request.return_value.__aenter__.return_value = _response(
+        401, text="ticket expired"
+    )
+
+    with pytest.raises(ProxmoxAuthError):
+        await pve.request("GET", "nodes")
+
+    session.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_renewal_with_two_factor_login_is_final():
+    """A renewal refused after a long outage is not followed by a login."""
+    pve, session = _two_factor_client()
+    pve.auth.birth_time = time.monotonic() - 2 * pve.auth.renew_age
+    session.post.return_value.__aenter__.return_value = _response(401)
+
+    with pytest.raises(ProxmoxAuthError):
+        await pve.request("GET", "nodes")
+
+    assert session.post.call_count == 1  # the renewal, and no login after it
+    session.request.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_relogin_with_two_factor_login_says_why():
+    """Asked by hand, relogin explains instead of sending a spent code."""
+    pve, session = _two_factor_client()
+
+    with pytest.raises(ProxmoxAuthError, match="one-time code"):
+        await pve.auth.relogin()
+
+    session.post.assert_not_called()

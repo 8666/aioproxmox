@@ -133,7 +133,7 @@ class ProxmoxHTTPAuth(ProxmoxHTTPAuthBase):
         self,
         username: str,
         password: str,
-        otp: bool | None = None,
+        otp: str | None = None,
         base_url: str = "",
         otptype: str = "totp",
         **kwargs: Any,
@@ -166,7 +166,7 @@ class ProxmoxHTTPAuth(ProxmoxHTTPAuthBase):
     async def _get_new_tokens(
         self,
         password: str | None = None,
-        otp: bool | None = None,
+        otp: str | None = None,
         otptype: str | None = None,
     ) -> None:
         """Retrieve new tokens for session."""
@@ -263,6 +263,9 @@ class ProxmoxHTTPAuth(ProxmoxHTTPAuthBase):
             try:
                 await self._get_new_tokens()
             except ProxmoxAuthError:
+                if self.otp:
+                    # The code was good for one login; the refusal stands.
+                    raise
                 _LOGGER.debug("Ticket renewal refused, logging in again")
                 await self._log_in_with_password()
                 return True
@@ -275,7 +278,16 @@ class ProxmoxHTTPAuth(ProxmoxHTTPAuthBase):
         client holds another one by the time this login gets its turn,
         another request has logged in meanwhile, and the refused one only
         has to be sent again.
+
+        With two-factor login there is nothing to log in again with: the
+        one-time code was good for one login, and sending it again only
+        adds a failed authentication to the node's log. That is raised.
         """
+        if self.otp:
+            raise ProxmoxAuthError(
+                f"Couldn't log in again as {self.username}: "
+                "a one-time code cannot be used twice"
+            )
         async with self._login_lock:
             if stale_ticket is not None and self.pve_auth_ticket != stale_ticket:
                 _LOGGER.debug("Another request logged in meanwhile")
@@ -361,8 +373,11 @@ class ProxmoxVE:
                 str(user), token_name, str(token_value), **auth_kwargs
             )
         elif password is not None:
+            # The code itself: Proxmox checks it in the second step of the
+            # login. Passing bool(otp) sent "totp:True" there, which no
+            # second factor accepts.
             self.auth = ProxmoxHTTPAuth(
-                str(user), password, bool(otp), base_url=self.base_url, **auth_kwargs
+                str(user), password, otp, base_url=self.base_url, **auth_kwargs
             )
         else:
             raise ProxmoxAuthError("No valid authentication credentials were supplied")
@@ -626,7 +641,8 @@ class ProxmoxVE:
                 )
             except ProxmoxAuthError:
                 relogin = getattr(self.auth, "relogin", None)
-                if relogin is None or logged_in:
+                # A one-time code is spent, so a 401 is final as for a token.
+                if relogin is None or logged_in or getattr(self.auth, "otp", None):
                     raise
                 if ticket is not None:
                     # A burst of requests refused together logs in once.

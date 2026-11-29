@@ -519,7 +519,7 @@ async def test_http_auth_ticket_tfa_unreadable_response(error, message):
     session.post.return_value.__aenter__.side_effect = [first_resp, otp_resp]
 
     auth = ProxmoxHTTPAuth(
-        "root@pam", "password", otp=True, base_url="https://mock", session=session
+        "root@pam", "password", otp="123456", base_url="https://mock", session=session
     )
 
     with pytest.raises(ProxmoxResponseError, match=message):

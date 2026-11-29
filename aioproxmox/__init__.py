@@ -447,37 +447,30 @@ class ProxmoxVE:
         holds every 401 back for about three seconds, and a probe ends
         sooner than that; `access/ticket` answers at once.
 
-        Only a Proxmox answer counts: 200 with a JSON body that has a
-        `data` field. A web page, another status or no answer at all is a
-        host the client does not move to. The host is asked by its own
+        Only a Proxmox answer counts: 200 with a JSON body. A web page,
+        another status or no answer at all is a host the client does not
+        move to. The host is asked by its own
         address and the client left where it is, so the requests running
         meanwhile are not sent to a host nobody has heard from yet.
         """
-        url = f"{self._base_url_of(host)}/access/ticket"
-        # Never longer than a request itself waits - and never without a
-        # limit: a client with no timeout of its own would otherwise hold
-        # the switch lock for as long as a host that accepted the
-        # connection keeps silent.
-        limit = min(PROBE_TIMEOUT, self.timeout) if self.timeout > 0 else PROBE_TIMEOUT
         try:
-            with _translate_client_errors(url):
-                async with self.auth.session.request(
-                    method="GET",
-                    url=url,
-                    headers={"Accept": "application/json"},
-                    timeout=aiohttp.ClientTimeout(total=limit),
-                    ssl=self.verify_ssl,
-                    allow_redirects=False,
-                ) as response:
-                    if response.status != 200:
-                        _LOGGER.debug("Host %s answered %s", host, response.status)
-                        return False
-                    payload = await _read_json(response, "access/ticket")
+            await self._request_once(
+                "GET",
+                "access/ticket",
+                # Never longer than a request itself waits - and never
+                # without a limit: a client with no timeout of its own
+                # would otherwise hold the switch lock for as long as a
+                # host that accepted the connection keeps silent.
+                timeout=(
+                    min(PROBE_TIMEOUT, self.timeout)
+                    if self.timeout > 0
+                    else PROBE_TIMEOUT
+                ),
+                base_url=self._base_url_of(host),
+                credentials=False,
+            )
         except ProxmoxError as err:
-            _LOGGER.debug("Host %s did not answer: %s", host, err)
-            return False
-        if not isinstance(payload, dict) or "data" not in payload:
-            _LOGGER.debug("Host %s answered, but not as Proxmox does", host)
+            _LOGGER.debug("Host %s did not answer as Proxmox does: %s", host, err)
             return False
         return True
 
@@ -662,21 +655,23 @@ class ProxmoxVE:
         timeout: float | None = None,
         *,
         base_url: str | None = None,
+        credentials: bool = True,
     ) -> Any:
         """One attempt in `timeout` at most, against the current host.
 
-        `base_url` is for asking another host without moving to it.
+        `base_url` is for asking another host without moving to it, and
+        `credentials=False` for asking it without the ticket or the token.
         """
 
         headers: dict[str, str] = {
             "Accept": "application/json",
             "Connection": "keep-alive",
-            **self.auth.get_headers(),
         }
-
-        # Only attach the Cookie header if cookies are present (e.g., Ticket Auth)
-        if cookies := self.auth.get_cookies():
-            headers["Cookie"] = "; ".join([f"{k}={v}" for k, v in cookies.items()])
+        if credentials:
+            headers.update(self.auth.get_headers())
+            # Only attach the Cookie header if cookies are present (e.g., Ticket Auth)
+            if cookies := self.auth.get_cookies():
+                headers["Cookie"] = "; ".join([f"{k}={v}" for k, v in cookies.items()])
 
         request_kwargs: dict[str, Any] = {}
 

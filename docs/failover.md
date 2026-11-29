@@ -73,8 +73,7 @@ nor a token goes to an address nobody has heard from yet, which with
 `version` without credentials would do as well, but Proxmox holds every
 `401` back for about three seconds, and a probe ends sooner than that.
 
-Only a Proxmox answer counts: `200` with a JSON body that has a `data`
-field. A web page, another status, a connection that fails or one that
+Only a Proxmox answer counts: `200` with a JSON body. A web page, another status, a connection that fails or one that
 never answers means the host is not there. A probe gets `PROBE_TIMEOUT` or the client's own
 `timeout`, whichever is shorter: it runs after a request has already
 waited that out, and with a long timeout a cluster of four would otherwise

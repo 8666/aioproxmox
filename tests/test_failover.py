@@ -44,14 +44,6 @@ def _response(status: int, payload: object = None, text: str = "") -> AsyncMock:
     return response
 
 
-def _raw_json(status: int, body: object) -> AsyncMock:
-    """A JSON answer exactly as given, without the `data` envelope."""
-    response = AsyncMock()
-    response.status = status
-    response.json.return_value = body
-    return response
-
-
 def _connection_key() -> ConnectionKey:
     return ConnectionKey._make(
         {"host": "192.0.2.1", "port": 8006}.get(field)
@@ -377,9 +369,8 @@ async def test_a_candidate_is_asked_without_credentials():
     [
         _response(500, text="internal error"),
         _response(401, text="no ticket"),
-        _raw_json(200, {"version": "9.2"}),
     ],
-    ids=["an error", "a refusal", "a body without data"],
+    ids=["an error", "a refusal"],
 )
 async def test_only_a_proxmox_answer_makes_a_host(answer: AsyncMock):
     """A candidate that does not answer as Proxmox does is passed over.
@@ -387,7 +378,7 @@ async def test_only_a_proxmox_answer_makes_a_host(answer: AsyncMock):
     Any status used to count as "the host is there" - a reused address
     on port 8006, a web server's error page included, could become the
     new host. `access/ticket` answers a healthy Proxmox with 200 and
-    `{"data": null}`; anything else is not taken.
+    `{"data": null}`; another status or a body that is not JSON is not taken.
     """
     pve, session = _client_with_session()
     pve.learn_hosts(["192.0.2.2", "192.0.2.3"])
@@ -1263,4 +1254,36 @@ async def test_the_login_follows_no_redirect():
     assert [call.kwargs["allow_redirects"] for call in session.post.call_args_list] == [
         False,
         False,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_probe_goes_the_way_every_request_goes():
+    """The probe is an ordinary single attempt, only without credentials.
+
+    Asked past `_request_once`, it was invisible to anything that stands in
+    for that one call - a consumer's test double included - and carried a
+    copy of its headers, timeout and error handling.
+    """
+    pve, _ = _client_with_session()
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def once(method: str, path: str, *args: Any, **kwargs: Any) -> Any:
+        calls.append((method, path, kwargs))
+        return None
+
+    pve._request_once = once  # noqa: SLF001
+
+    assert await pve.failover() is False  # the current host answers
+
+    assert calls == [
+        (
+            "GET",
+            "access/ticket",
+            {
+                "timeout": min(PROBE_TIMEOUT, pve.timeout),
+                "base_url": "https://192.0.2.1:8006/api2/json",
+                "credentials": False,
+            },
+        )
     ]

@@ -1,5 +1,6 @@
 """Tests for logging in again once a ticket has died."""
 
+import asyncio
 import time
 from unittest.mock import AsyncMock
 
@@ -159,3 +160,65 @@ async def test_a_renewal_with_the_ticket_leaves_the_login_to_the_request():
 
     assert await pve.request("GET", "nodes") == {"ok": 1}
     assert session.post.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_burst_after_an_outage_logs_in_once():
+    """Requests that all find the ticket expired renew and log in once between them.
+
+    Each used to renew the old ticket itself and, refused, send the
+    password: five requests, five refused renewals and five logins in the
+    node's log - what fail2ban counts.
+    """
+    pve, session = _client_with_session()
+    pve.auth.birth_time = time.monotonic() - 2 * pve.auth.renew_age
+    granted = _response(200, {"ticket": "t2", "CSRFPreventionToken": "c2"})
+
+    async def ticket_request() -> AsyncMock:
+        await asyncio.sleep(0)  # the others get as far as this one
+        if session.post.call_count == 1:
+            return _response(401)  # the renewal with the old ticket
+        return granted  # the login with the password
+
+    session.post.return_value.__aenter__.side_effect = ticket_request
+    session.request.return_value.__aenter__.return_value = _response(200, {"ok": 1})
+
+    answers = await asyncio.gather(*(pve.request("GET", "nodes") for _ in range(5)))
+
+    assert answers == [{"ok": 1}] * 5
+    assert session.post.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_401s_logs_in_once():
+    """Requests refused together send the password once; the rest repeat with it."""
+    pve, session = _client_with_session()
+    pve.auth.pve_auth_ticket = "t1"
+    refused = 0
+
+    async def answer() -> AsyncMock:
+        nonlocal refused
+        if pve.auth.pve_auth_ticket == "t1":
+            refused += 1
+            await asyncio.sleep(0)  # all three are refused before any logs in
+            return _response(401, text="ticket expired")
+        return _response(200, {"ok": 1})
+
+    session.request.return_value.__aenter__.side_effect = answer
+
+    answers = await asyncio.gather(*(pve.request("GET", "nodes") for _ in range(3)))
+
+    assert answers == [{"ok": 1}] * 3
+    assert refused == 3
+    assert session.post.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_login_another_request_has_made_is_not_repeated():
+    """Relogin with the refused ticket does nothing once the client holds a new one."""
+    pve, session = _client_with_session()
+    pve.auth.pve_auth_ticket = "t2"  # another request has logged in
+
+    await pve.auth.relogin(stale_ticket="t1")
+
+    session.post.assert_not_called()

@@ -1072,3 +1072,116 @@ async def test_a_request_that_moved_for_its_login_does_not_move_again():
 
     assert pve.host == "192.0.2.2"
     assert session.request.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_a_move_in_the_renewal_is_the_one_move():
+    """A request whose renewal already moved is done trying when the next host fails.
+
+    The renewal failed on host 1 and moved to host 2; the request then failed
+    on host 2. It used to start counting afresh after the renewal and walk on
+    to host 3 - two moves for one request.
+    """
+    pve, session = _client_with_session()
+    pve.learn_hosts(["192.0.2.2", "192.0.2.3"])
+    pve.auth.birth_time = time.monotonic() - 2 * pve.auth.renew_age
+    login = _response(200, {"ticket": "t2", "CSRFPreventionToken": "c2"})
+    session.post.return_value.__aenter__.side_effect = [
+        aiohttp.ClientConnectionError("refused"),  # renewal on host 1
+        login,  # renewal on host 2
+    ]
+    session.request.return_value.__aenter__.side_effect = [
+        _response(200, {"version": "9.2"}),  # version probe on host 2
+        aiohttp.ClientConnectionError("refused"),  # the request on host 2
+        aiohttp.ClientConnectionError("refused"),  # host 2 asked again, if it were
+        _response(200, {"version": "9.2"}),  # host 3, if it were asked
+        _response(200, {"ok": 1}),  # the request there, if it were sent
+    ]
+
+    with pytest.raises(ProxmoxConnectionError):
+        await pve.request("GET", "nodes")
+
+    assert pve.host == "192.0.2.2"
+    assert session.request.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_login_that_fails_is_answered_from_where_it_was_made():
+    """The login goes to the host the client is on by then, and that host is left.
+
+    A 401 came from host 1, and meanwhile another request moved the client
+    to host 2. The login there finds nobody. Handing the failover host 1
+    made it take the earlier move for this one, and log in on host 2 again
+    instead of trying host 3.
+    """
+    pve, session = _client_with_session()
+    pve.learn_hosts(["192.0.2.2", "192.0.2.3"])
+    granted = session.post.return_value.__aenter__.return_value
+    session.post.return_value.__aenter__.side_effect = [
+        aiohttp.ClientConnectionError("refused"),  # the login on host 2
+        granted,  # the login on host 3
+    ]
+    answered = 0
+
+    async def answer() -> AsyncMock:
+        nonlocal answered
+        answered += 1
+        if answered == 1:  # the request on host 1, while another one moves
+            assert await pve.failover(verify_current=False)
+            return _response(401, text="ticket expired")
+        if answered in (2, 3):  # host 2 for that move, host 3 for this one
+            return _response(200, {"version": "9.2"})
+        return _response(200, {"ok": 1})  # the request on host 3
+
+    session.request.return_value.__aenter__.side_effect = answer
+
+    assert await pve.request("GET", "nodes") == {"ok": 1}
+
+    assert pve.host == "192.0.2.3"
+    logins = [call.args[0] for call in session.post.call_args_list]
+    assert logins == [
+        "https://192.0.2.2:8006/api2/json/access/ticket",
+        "https://192.0.2.3:8006/api2/json/access/ticket",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_client_without_a_timeout_still_bounds_its_probe():
+    """A probe never runs without a limit, whatever the client was given.
+
+    With a timeout of 0 aiohttp waits for ever. A host that accepts the
+    connection and then says nothing held the switch lock that long, and
+    every request behind it.
+    """
+    session = AsyncMock(spec=aiohttp.ClientSession)
+    pve = ProxmoxVE(
+        session=session,
+        host="192.0.2.1",
+        user="root@pam",
+        token_name="ha",
+        token_value="secret",
+        timeout=0,
+    )
+    pve.learn_hosts(["192.0.2.2"])
+    session.request.return_value.__aenter__.return_value = _response(
+        200, {"version": "9.2"}
+    )
+
+    assert await pve.failover() is False  # the current host answers
+
+    assert session.request.call_args.kwargs["timeout"].total == PROBE_TIMEOUT
+
+
+@pytest.mark.asyncio
+async def test_no_redirect_is_followed():
+    """Proxmox does not redirect; a request that is sent elsewhere is not followed.
+
+    A redirect means the request went out before the connection that then
+    failed, and a command repeated on another node would run twice.
+    """
+    pve, session = _client_with_session()
+    session.request.return_value.__aenter__.return_value = _response(200, {"ok": 1})
+
+    await pve.request("POST", "nodes/pve/qemu/100/status/shutdown")
+
+    assert session.request.call_args.kwargs["allow_redirects"] is False

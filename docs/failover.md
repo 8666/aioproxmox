@@ -73,7 +73,10 @@ anywhere else. Only a connection that fails, or one that never answers,
 means the host is gone. A probe gets `PROBE_TIMEOUT` or the client's own
 `timeout`, whichever is shorter: it runs after a request has already
 waited that out, and with a long timeout a cluster of four would otherwise
-spend minutes establishing what it could say in seconds.
+spend minutes establishing what it could say in seconds. A client with no
+`timeout` of its own (`0`) still probes with `PROBE_TIMEOUT`: the probe runs
+under the switch lock, and a host that accepts the connection and then
+says nothing would hold every request behind it.
 
 Proxmox holds a `401` back for about three seconds - for a token it does
 not know, a ticket that has run out and a login it refuses alike. A
@@ -124,7 +127,9 @@ port that refused, an address with no route, a name that did not resolve. A
 connection that broke or timed out after it was made may have delivered the
 command, and a second `shutdown` or `vzdump` is worse than an error. So the
 client still moves, the `ProxmoxConnectionError` is raised, and the next
-call goes to the new host.
+call goes to the new host. Redirects are not followed - Proxmox does not
+send any, and behind one the request would have gone out before the
+connection that failed.
 
 With a password, a `401` is answered by logging in again, and that can
 meet a move in one request. The ticket may be refused on the node the client
@@ -133,7 +138,11 @@ login finds the host gone: it goes to the host itself, like the renewal, so
 the client moves without asking again, logs in on the next node and sends
 the request there - a command included, since the `401` means it was
 refused, not run. A request logs in once and moves once, in whichever order
-it needs to; what fails after that is raised. A password the next node
+it needs to, and the ticket renewal before it counts: a renewal that moved
+to another node or had to log in with the password has used that up. What
+fails after that is raised. A login that finds nobody is answered from the
+host it was made on, which is not always the host the `401` came from:
+another request may have moved the client in between. A password the next node
 refuses is as final as on the first, and so is a `401` for a token.
 
 A host that is switched off is met in one of two ways, depending on the

@@ -114,8 +114,13 @@ class ProxmoxHTTPAuthBase:
         """Return headers."""
         return {}
 
-    async def check_and_refresh(self, method: str) -> None:
-        """Asynchronously refresh credentials if required before a request."""
+    async def check_and_refresh(self, method: str) -> bool:
+        """Refresh credentials if required before a request.
+
+        Returns whether that took a login with the password - which counts
+        as the one login a request may make.
+        """
+        return False
 
 
 class ProxmoxHTTPAuth(ProxmoxHTTPAuthBase):
@@ -227,22 +232,26 @@ class ProxmoxHTTPAuth(ProxmoxHTTPAuthBase):
         # Return CSRF prevention tokens strictly for mutation traffic
         return {"CSRFPreventionToken": self.csrf_prevention_token}
 
-    async def check_and_refresh(self, method: str) -> None:
+    async def check_and_refresh(self, method: str) -> bool:
         """Asynchronously refresh credentials if required before a request.
 
         A ticket renews itself for as long as it is valid - two hours. After
         a host has been unreachable longer than that, the renewal is refused
         exactly like a wrong password would be; the password is still here,
-        so log in again with it before giving up.
+        so log in again with it before giving up. Returns whether it did: a
+        request that follows makes no second login on a 401.
         """
         time_diff = time.monotonic() - self.birth_time
-        if time_diff >= self.renew_age:
-            _LOGGER.debug("Refreshing ticket (age %s)", time_diff)
-            try:
-                await self._get_new_tokens()
-            except ProxmoxAuthError:
-                _LOGGER.debug("Ticket renewal refused, logging in again")
-                await self.relogin()
+        if time_diff < self.renew_age:
+            return False
+        _LOGGER.debug("Refreshing ticket (age %s)", time_diff)
+        try:
+            await self._get_new_tokens()
+        except ProxmoxAuthError:
+            _LOGGER.debug("Ticket renewal refused, logging in again")
+            await self.relogin()
+            return True
+        return False
 
     async def relogin(self) -> None:
         """Log in again with the stored password, replacing ticket and CSRF token."""
@@ -442,8 +451,15 @@ class ProxmoxVE:
             await self._request_once(
                 "GET",
                 "version",
-                # Never longer than a request itself waits.
-                timeout=min(PROBE_TIMEOUT, self.timeout),
+                # Never longer than a request itself waits - and never
+                # without a limit: a client with no timeout of its own
+                # would otherwise hold the switch lock for as long as a
+                # host that accepted the connection keeps silent.
+                timeout=(
+                    min(PROBE_TIMEOUT, self.timeout)
+                    if self.timeout and self.timeout > 0
+                    else PROBE_TIMEOUT
+                ),
                 base_url=self._base_url_of(host),
             )
         except ProxmoxAPIError as err:
@@ -557,9 +573,12 @@ class ProxmoxVE:
         and each is answered once, in whichever order they come.
         """
         host_before = self.host
+        # One login and one move at most: every turn uses up one of them,
+        # the renewal's included.
+        moved = False
         try:
             with _translate_client_errors(self.base_url):
-                await self.auth.check_and_refresh(method=method)
+                logged_in = await self.auth.check_and_refresh(method=method)
         except ProxmoxConnectionError as err:
             # The renewal goes to the host itself, so its failure is proof
             # enough and there is nothing to ask the host again.
@@ -567,10 +586,9 @@ class ProxmoxVE:
                 err, from_host=host_before, verify_current=False
             ):
                 raise
+            moved = True
             with _translate_client_errors(self.base_url):
-                await self.auth.check_and_refresh(method=method)
-        # One login and one move at most: every turn uses up one of them.
-        moved = logged_in = False
+                logged_in = await self.auth.check_and_refresh(method=method)
         while True:
             host_before = self.host
             try:
@@ -583,9 +601,7 @@ class ProxmoxVE:
                     raise
                 _LOGGER.debug("Request to %s refused with 401, logging in again", path)
                 logged_in = True
-                if await self._logged_in_again(
-                    relogin, from_host=host_before, may_move=not moved
-                ):
+                if await self._logged_in_again(relogin, may_move=not moved):
                     moved = True
             except ProxmoxConnectionError as err:
                 if moved or not await self._moved_on(err, from_host=host_before):
@@ -600,7 +616,6 @@ class ProxmoxVE:
         self,
         relogin: Callable[[], Awaitable[None]],
         *,
-        from_host: str,
         may_move: bool,
     ) -> bool:
         """Log in with the stored password; return whether that took a move.
@@ -609,13 +624,19 @@ class ProxmoxVE:
         nobody there is nothing to ask the host again, and the login is
         made on the next node instead. What it follows was refused, not
         run, so the request goes there whatever it is.
+
+        The login is made wherever the client is by then - another request
+        may have moved it since the 401 came back. That host is the one
+        whose failure counts; the 401's would make the failover take the
+        earlier move for this one and send the login to the same host again.
         """
+        login_host = self.host
         try:
             with _translate_client_errors(self.base_url):
                 await relogin()
         except ProxmoxConnectionError as err:
             if not may_move or not await self._moved_on(
-                err, from_host=from_host, verify_current=False
+                err, from_host=login_host, verify_current=False
             ):
                 raise
             with _translate_client_errors(self.base_url):
@@ -670,6 +691,10 @@ class ProxmoxVE:
                 headers=headers,
                 timeout=client_timeout,
                 ssl=self.verify_ssl,
+                # Proxmox does not redirect. Following one would mean the
+                # request went out before the connection that failed, and
+                # a command repeated on another node would run twice.
+                allow_redirects=False,
                 **request_kwargs,
             ) as response:
                 if response.status == 401:

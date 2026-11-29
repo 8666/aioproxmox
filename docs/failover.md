@@ -129,7 +129,9 @@ command, and a second `shutdown` or `vzdump` is worse than an error. So the
 client still moves, the `ProxmoxConnectionError` is raised, and the next
 call goes to the new host. Redirects are not followed - Proxmox does not
 send any, and behind one the request would have gone out before the
-connection that failed.
+connection that failed. A `3xx` is raised as a `ProxmoxAPIError` like any
+other status. The login does not follow one either: its body carries the
+password, the ticket or the one-time code.
 
 With a password, a `401` is answered by logging in again, and that can
 meet a move in one request. The ticket may be refused on the node the client

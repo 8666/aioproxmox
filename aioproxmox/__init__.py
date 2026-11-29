@@ -167,11 +167,14 @@ class ProxmoxHTTPAuth(ProxmoxHTTPAuthBase):
         data = {"username": self.username, "password": target_password}
         timeout = aiohttp.ClientTimeout(total=self.timeout)
 
+        # The body carries the password or the ticket: a 307 or 308 would
+        # send it on to wherever the redirect points.
         async with self.session.post(
             f"{self.base_url}/access/ticket",
             data=data,
             timeout=timeout,
             ssl=self.verify_ssl,
+            allow_redirects=False,
         ) as response:
             if response.status == 401:
                 raise ProxmoxAuthError(
@@ -203,6 +206,7 @@ class ProxmoxHTTPAuth(ProxmoxHTTPAuthBase):
                     data=otpdata,
                     timeout=timeout,
                     ssl=self.verify_ssl,
+                    allow_redirects=False,
                 ) as otpresp:
                     if otpresp.status == 401:
                         raise ProxmoxAuthError(
@@ -457,7 +461,7 @@ class ProxmoxVE:
                 # host that accepted the connection keeps silent.
                 timeout=(
                     min(PROBE_TIMEOUT, self.timeout)
-                    if self.timeout and self.timeout > 0
+                    if self.timeout > 0
                     else PROBE_TIMEOUT
                 ),
                 base_url=self._base_url_of(host),

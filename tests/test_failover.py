@@ -14,6 +14,7 @@ from aioproxmox import ProxmoxHTTPAuth, ProxmoxVE
 from aioproxmox.const import PROBE_TIMEOUT
 from aioproxmox.endpoints import ClusterEndpoint
 from aioproxmox.exceptions import (
+    ProxmoxAPIError,
     ProxmoxAuthError,
     ProxmoxConnectionError,
     ProxmoxSSLError,
@@ -1185,3 +1186,36 @@ async def test_no_redirect_is_followed():
     await pve.request("POST", "nodes/pve/qemu/100/status/shutdown")
 
     assert session.request.call_args.kwargs["allow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_is_raised_like_any_other_status():
+    """A 3xx is not followed, and comes back as the API error it is."""
+    pve, session = _client_with_session()
+    session.request.return_value.__aenter__.return_value = _response(302, text="moved")
+
+    with pytest.raises(ProxmoxAPIError) as raised:
+        await pve.request("GET", "nodes")
+
+    assert raised.value.status == 302
+
+
+@pytest.mark.asyncio
+async def test_the_login_follows_no_redirect():
+    """The password, and the one-time code after it, are not sent on behind a redirect."""
+    session = AsyncMock(spec=aiohttp.ClientSession)
+    first = _response(
+        200, {"ticket": "half", "CSRFPreventionToken": "c1", "NeedTFA": 1}
+    )
+    second = _response(200, {"ticket": "t1", "CSRFPreventionToken": "c1"})
+    session.post.return_value.__aenter__.side_effect = [first, second]
+    auth = ProxmoxHTTPAuth(
+        "root@pam", "secret", otp="123456", base_url="https://mock", session=session
+    )
+
+    await auth.async_init()
+
+    assert [call.kwargs["allow_redirects"] for call in session.post.call_args_list] == [
+        False,
+        False,
+    ]

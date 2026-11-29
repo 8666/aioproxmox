@@ -44,6 +44,14 @@ def _response(status: int, payload: object = None, text: str = "") -> AsyncMock:
     return response
 
 
+def _raw_json(status: int, body: object) -> AsyncMock:
+    """A JSON answer exactly as given, without the `data` envelope."""
+    response = AsyncMock()
+    response.status = status
+    response.json.return_value = body
+    return response
+
+
 def _connection_key() -> ConnectionKey:
     return ConnectionKey._make(
         {"host": "192.0.2.1", "port": 8006}.get(field)
@@ -163,7 +171,7 @@ async def test_a_burst_of_renewals_moves_once():
     assert pve.host == "192.0.2.2"
     urls = [call.kwargs["url"] for call in session.request.call_args_list]
     assert urls == [
-        "https://192.0.2.2:8006/api2/json/version",
+        "https://192.0.2.2:8006/api2/json/access/ticket",
         "https://192.0.2.2:8006/api2/json/nodes",
         "https://192.0.2.2:8006/api2/json/nodes",
     ]
@@ -335,14 +343,12 @@ async def test_the_second_request_repeats_where_the_first_moved_to():
 
 
 @pytest.mark.asyncio
-async def test_a_host_that_refuses_the_credentials_is_still_a_host():
-    """A 401 is an answer: the host is there, it only wants a ticket.
+async def test_a_candidate_is_asked_without_credentials():
+    """The probe carries neither the ticket nor a token.
 
-    `version` needs authentication, and before a password login there is
-    no ticket to send - so every healthy candidate replies 401. Counting
-    that as silence left a client whose host had gone unable to log in
-    anywhere else: the fallback found nothing and setup failed with
-    "connection is unreachable" for as long as the node stayed down.
+    It asked `version` with the client's credentials, so with `verify_ssl`
+    off whatever sat on a reused or stale address received them before the
+    client had decided anything. `access/ticket` answers anyone, at once.
     """
     pve, session = _client_with_session()
     pve.learn_hosts(["192.0.2.2"])
@@ -351,18 +357,38 @@ async def test_a_host_that_refuses_the_credentials_is_still_a_host():
         _response(200, {"ticket": "t2", "CSRFPreventionToken": "c2"}),  # on host 2
     ]
     session.request.return_value.__aenter__.side_effect = [
-        _response(401, text="no ticket"),  # host 2, asked without a ticket
+        _response(200, None),  # host 2, access/ticket asked without credentials
         _response(200, {"ok": 1}),  # the request there
     ]
     pve.auth.birth_time = time.monotonic() - 2 * pve.auth.renew_age
 
     assert await pve.request("GET", "nodes") == {"ok": 1}
     assert pve.host == "192.0.2.2"
+    probe = session.request.call_args_list[0].kwargs
+    assert probe["url"] == "https://192.0.2.2:8006/api2/json/access/ticket"
+    assert "Cookie" not in probe["headers"]
+    assert "Authorization" not in probe["headers"]
+    assert "CSRFPreventionToken" not in probe["headers"]
 
 
 @pytest.mark.asyncio
-async def test_a_host_that_answers_with_an_error_is_still_a_host():
-    """Any status is an answer: the question is whether the host is there."""
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _response(500, text="internal error"),
+        _response(401, text="no ticket"),
+        _raw_json(200, {"version": "9.2"}),
+    ],
+    ids=["an error", "a refusal", "a body without data"],
+)
+async def test_only_a_proxmox_answer_makes_a_host(answer: AsyncMock):
+    """A candidate that does not answer as Proxmox does is passed over.
+
+    Any status used to count as "the host is there" - a reused address
+    on port 8006, a web server's error page included, could become the
+    new host. `access/ticket` answers a healthy Proxmox with 200 and
+    `{"data": null}`; anything else is not taken.
+    """
     pve, session = _client_with_session()
     pve.learn_hosts(["192.0.2.2", "192.0.2.3"])
     in_use = _answering(
@@ -371,15 +397,34 @@ async def test_a_host_that_answers_with_an_error_is_still_a_host():
         [
             aiohttp.ClientConnectionError("refused"),  # the request on host 1
             aiohttp.ClientConnectionError("refused"),  # host 1, asked again
-            _response(500, text="internal error"),  # host 2, asked
+            answer,  # host 2, asked
+            _response(200, None),  # host 3, asked
             _response(200, {"ok": 1}),  # the request there
         ],
     )
 
     assert await pve.request("GET", "nodes") == {"ok": 1}
-    assert pve.host == "192.0.2.2"
-    # Asked from where the client was, and host 3 never needed.
-    assert in_use == ["192.0.2.1", "192.0.2.1", "192.0.2.1", "192.0.2.2"]
+    assert pve.host == "192.0.2.3"
+    assert in_use == ["192.0.2.1", "192.0.2.1", "192.0.2.1", "192.0.2.1", "192.0.2.3"]
+
+
+@pytest.mark.asyncio
+async def test_a_web_page_is_not_a_proxmox_answer():
+    """A 200 that is not JSON - another server's page - is not taken either."""
+    pve, session = _client_with_session()
+    pve.learn_hosts(["192.0.2.2"])
+    page = _response(200)
+    page.json.side_effect = ValueError("Expecting value")
+    session.request.return_value.__aenter__.side_effect = [
+        aiohttp.ClientConnectionError("refused"),  # the request on host 1
+        aiohttp.ClientConnectionError("refused"),  # host 1, asked again
+        page,  # host 2 answers with a page
+    ]
+
+    with pytest.raises(ProxmoxConnectionError):
+        await pve.request("GET", "nodes")
+
+    assert pve.host == "192.0.2.1"
 
 
 @pytest.mark.asyncio
@@ -543,9 +588,9 @@ async def test_a_candidate_is_asked_without_moving_the_client():
     urls = [call.kwargs["url"] for call in session.request.call_args_list]
     assert urls == [
         "https://192.0.2.1:8006/api2/json/nodes",
-        "https://192.0.2.1:8006/api2/json/version",
-        "https://192.0.2.2:8006/api2/json/version",
-        "https://192.0.2.3:8006/api2/json/version",
+        "https://192.0.2.1:8006/api2/json/access/ticket",
+        "https://192.0.2.2:8006/api2/json/access/ticket",
+        "https://192.0.2.3:8006/api2/json/access/ticket",
         "https://192.0.2.3:8006/api2/json/nodes",
     ]
     assert in_use == ["192.0.2.1"] * 4 + ["192.0.2.3"]
@@ -637,7 +682,7 @@ async def test_the_first_login_leaves_a_host_that_is_not_there():
         _response(200, {"ticket": "t1", "CSRFPreventionToken": "c1"}),  # on host 2
     ]
     session.request.return_value.__aenter__.side_effect = [
-        _response(401, text="no ticket"),  # host 2, asked without a ticket
+        _response(200, None),  # host 2, access/ticket asked without credentials
         _response(200, []),  # cluster/resources there
     ]
 
@@ -1043,7 +1088,7 @@ async def test_a_burst_of_logins_moves_once():
     assert urls == [
         "https://192.0.2.1:8006/api2/json/nodes",
         "https://192.0.2.1:8006/api2/json/nodes",
-        "https://192.0.2.2:8006/api2/json/version",
+        "https://192.0.2.2:8006/api2/json/access/ticket",
         "https://192.0.2.2:8006/api2/json/nodes",
         "https://192.0.2.2:8006/api2/json/nodes",
     ]

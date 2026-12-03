@@ -11,6 +11,17 @@ from mashumaro.types import Discriminator
 
 _LOGGER = logging.getLogger(__name__)
 
+# Values already warned about; models are parsed again on every request
+_LOGGED_UNKNOWN: set[tuple[str, str]] = set()
+
+
+def _log_unknown(msg: str, value: Any) -> None:
+    """Warn about an unknown value once."""
+    if (key := (msg, repr(value))) in _LOGGED_UNKNOWN:
+        return
+    _LOGGED_UNKNOWN.add(key)
+    _LOGGER.warning(msg, value)
+
 
 @dataclass(slots=True)
 class ProxmoxVEDataClass(DataClassDictMixin):
@@ -47,7 +58,7 @@ class ResourceType(StrEnum):
 
     @classmethod
     def _missing_(cls, value: Any) -> ResourceType:
-        _LOGGER.warning("Unknown Proxmox resource type encountered: %r", value)
+        _log_unknown("Unknown Proxmox resource type encountered: %r", value)
         return cls.UNKNOWN
 
 
@@ -64,7 +75,7 @@ class OperationalStatus(StrEnum):
 
     @classmethod
     def _missing_(cls, value: Any) -> OperationalStatus:
-        _LOGGER.warning("Unknown Proxmox resource status encountered: %r", value)
+        _log_unknown("Unknown Proxmox resource status encountered: %r", value)
         return cls.UNKNOWN
 
 
@@ -91,7 +102,7 @@ class AptArchType(StrEnum):
 
     @classmethod
     def _missing_(cls, value: Any) -> AptArchType:
-        _LOGGER.warning("Unknown Proxmox apt architecture type encountered: %r", value)
+        _log_unknown("Unknown Proxmox apt architecture type encountered: %r", value)
         return cls.UNKNOWN
 
 
@@ -109,18 +120,26 @@ class QmpStatus(StrEnum):
 class StoragePluginType(StrEnum):
     """Proxmox storage backend plugins."""
 
+    BTRFS = "btrfs"
+    CEPHFS = "cephfs"
+    CIFS = "cifs"
     DIR = "dir"
-    LVMTHIN = "lvmthin"
+    ESXI = "esxi"
+    GLUSTERFS = "glusterfs"  # Removed in Proxmox VE 9
+    ISCSI = "iscsi"
+    ISCSIDIRECT = "iscsidirect"
     LVM = "lvm"
+    LVMTHIN = "lvmthin"
     NFS = "nfs"
     PBS = "pbs"
-    CEPHFS = "cephfs"
     RBD = "rbd"
+    ZFS = "zfs"
+    ZFSPOOL = "zfspool"
     UNKNOWN = "unknown"
 
     @classmethod
     def _missing_(cls, value: Any) -> StoragePluginType:
-        _LOGGER.warning("Unknown Proxmox storage plugin type encountered: %r", value)
+        _log_unknown("Unknown Proxmox storage plugin type encountered: %r", value)
         return cls.UNKNOWN
 
 
@@ -543,7 +562,7 @@ def deserialize_resource_list(value: Any) -> list[Any]:
                 case "pool" | "sdn" | "openvz":
                     continue
                 case _:
-                    _LOGGER.warning("Skipping unknown Proxmox resource type: %r", kind)
+                    _log_unknown("Skipping unknown Proxmox resource type: %r", kind)
         except Exception:
             _LOGGER.exception("Failed to parse resource item %r", item.get("id"))
 

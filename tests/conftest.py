@@ -6,6 +6,8 @@ from typing import Any
 
 import pytest
 
+from aioproxmox.model import pve
+
 USERDATA = Path(__file__).parent.parent / "userdata"
 
 
@@ -16,6 +18,12 @@ def mock_pve_fixture(
     userdata_file = USERDATA / file
     raw = json.loads(userdata_file.read_text(encoding="utf-8"))
     return raw.get("data", {})
+
+
+@pytest.fixture(autouse=True)
+def reset_logged_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let every test see the warning for an unknown value."""
+    monkeypatch.setattr(pve, "_LOGGED_UNKNOWN", set())
 
 
 @pytest.fixture

@@ -1,6 +1,8 @@
 """Testing."""
 
+import json
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -157,6 +159,28 @@ def test_resource_enum_fallbacks(caplog):
         plugin_type = StoragePluginType("_future_plugin_")
         assert plugin_type == StoragePluginType.UNKNOWN
         assert "Unknown Proxmox storage plugin type encountered" in caplog.text
+
+
+def test_storage_plugin_types_match_proxmox(caplog):
+    """Ensure every storage type the Proxmox API lists is known."""
+    schema = json.loads(
+        (Path(__file__).parent.parent / "schema" / "pve_api.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    with caplog.at_level(logging.WARNING):
+        for plugin in schema["/storage"]["GET"]["enums"]["type"]:
+            assert StoragePluginType(plugin) != StoragePluginType.UNKNOWN
+    assert not caplog.records
+
+
+def test_unknown_value_warns_once(caplog):
+    """Ensure an unknown value is only warned about the first time."""
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            assert StoragePluginType("_future_plugin_") == StoragePluginType.UNKNOWN
+        assert StoragePluginType(["unhashable"]) == StoragePluginType.UNKNOWN
+    assert len(caplog.records) == 2
 
 
 def test_deserialize_lxc_and_network(caplog):

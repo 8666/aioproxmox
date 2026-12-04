@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 import logging
 import time
 from typing import Any
@@ -147,6 +148,12 @@ class ProxmoxHTTPAuth(ProxmoxHTTPAuthBase):
         self.pve_auth_ticket = ""
         self.csrf_prevention_token = ""
         self.birth_time = 0.0
+        # One renewal or login at a time. After an outage every request of
+        # a burst found the same old ticket, and each renewed it - or, past
+        # two hours, had it refused and sent the password: as many failed
+        # authentications in the node's log as there were requests, which
+        # is what fail2ban counts.
+        self._login_lock = asyncio.Lock()
 
     async def async_init(self) -> Any:
         """Initial token acquisition loop."""
@@ -245,20 +252,37 @@ class ProxmoxHTTPAuth(ProxmoxHTTPAuthBase):
         so log in again with it before giving up. Returns whether it did: a
         request that follows makes no second login on a 401.
         """
-        time_diff = time.monotonic() - self.birth_time
-        if time_diff < self.renew_age:
+        if time.monotonic() - self.birth_time < self.renew_age:
             return False
-        _LOGGER.debug("Refreshing ticket (age %s)", time_diff)
-        try:
-            await self._get_new_tokens()
-        except ProxmoxAuthError:
-            _LOGGER.debug("Ticket renewal refused, logging in again")
-            await self.relogin()
-            return True
-        return False
+        async with self._login_lock:
+            # Asked again: the request that held the lock may have renewed.
+            time_diff = time.monotonic() - self.birth_time
+            if time_diff < self.renew_age:
+                return False
+            _LOGGER.debug("Refreshing ticket (age %s)", time_diff)
+            try:
+                await self._get_new_tokens()
+            except ProxmoxAuthError:
+                _LOGGER.debug("Ticket renewal refused, logging in again")
+                await self._log_in_with_password()
+                return True
+            return False
 
-    async def relogin(self) -> None:
-        """Log in again with the stored password, replacing ticket and CSRF token."""
+    async def relogin(self, stale_ticket: str | None = None) -> None:
+        """Log in again with the stored password, replacing ticket and CSRF token.
+
+        `stale_ticket` is the ticket a refused request carried. Where the
+        client holds another one by the time this login gets its turn,
+        another request has logged in meanwhile, and the refused one only
+        has to be sent again.
+        """
+        async with self._login_lock:
+            if stale_ticket is not None and self.pve_auth_ticket != stale_ticket:
+                _LOGGER.debug("Another request logged in meanwhile")
+                return
+            await self._log_in_with_password()
+
+    async def _log_in_with_password(self) -> None:
         await self._get_new_tokens(
             password=self.password, otp=self.otp, otptype=self.otptype
         )
@@ -595,6 +619,7 @@ class ProxmoxVE:
                 logged_in = await self.auth.check_and_refresh(method=method)
         while True:
             host_before = self.host
+            ticket = getattr(self.auth, "pve_auth_ticket", None)
             try:
                 return await self._request_once(
                     method, path, json_data, params, timeout
@@ -603,6 +628,9 @@ class ProxmoxVE:
                 relogin = getattr(self.auth, "relogin", None)
                 if relogin is None or logged_in:
                     raise
+                if ticket is not None:
+                    # A burst of requests refused together logs in once.
+                    relogin = partial(relogin, stale_ticket=ticket)
                 _LOGGER.debug("Request to %s refused with 401, logging in again", path)
                 logged_in = True
                 if await self._logged_in_again(relogin, may_move=not moved):

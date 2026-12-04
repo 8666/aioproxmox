@@ -142,7 +142,10 @@ the request there - a command included, since the `401` means it was
 refused, not run. A request logs in once and moves once, in whichever order
 it needs to, and the ticket renewal before it counts: a renewal that moved
 to another node or had to log in with the password has used that up. What
-fails after that is raised. A login that finds nobody is answered from the
+fails after that is raised. Requests that run into the same old ticket at
+once - a burst after an outage - renew it and log in once between them;
+the others wait for that and carry on with the new ticket. A login that
+finds nobody is answered from the
 host it was made on, which is not always the host the `401` came from:
 another request may have moved the client in between. A password the next node
 refuses is as final as on the first, and so is a `401` for a token.

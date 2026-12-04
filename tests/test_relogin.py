@@ -112,3 +112,50 @@ async def test_a_ticket_refused_again_after_the_login_is_reported():
 
     assert session.post.call_count == 1
     assert session.request.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_login_in_the_renewal_is_the_one_login():
+    """A request whose renewal had to log in does not log in a second time.
+
+    The renewal was refused and the password let the client in. When the
+    request then gets a 401 all the same, that is the answer - sending the
+    password again would only add an authentication failure to the log.
+    """
+    pve, session = _client_with_session()
+    pve.auth.birth_time = time.monotonic() - 2 * pve.auth.renew_age
+    granted = _response(200, {"ticket": "t2", "CSRFPreventionToken": "c2"})
+    session.post.return_value.__aenter__.side_effect = [
+        _response(401),  # the renewal with the old ticket, refused
+        granted,  # the login with the password
+        granted,  # a second login, if it were made
+    ]
+    session.request.return_value.__aenter__.side_effect = [
+        _response(401, text="permission check failed"),  # the request
+        _response(200, {"ok": 1}),  # the request once more, if it were sent
+    ]
+
+    with pytest.raises(ProxmoxAuthError):
+        await pve.request("GET", "nodes")
+
+    assert session.post.call_count == 2
+    assert session.request.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_renewal_with_the_ticket_leaves_the_login_to_the_request():
+    """A renewal that needed no password leaves the request its one login."""
+    pve, session = _client_with_session()
+    pve.auth.birth_time = time.monotonic() - 2 * pve.auth.renew_age
+    granted = _response(200, {"ticket": "t2", "CSRFPreventionToken": "c2"})
+    session.post.return_value.__aenter__.side_effect = [
+        granted,  # the renewal with the old ticket
+        granted,  # the login after the 401
+    ]
+    session.request.return_value.__aenter__.side_effect = [
+        _response(401, text="ticket expired"),  # the request
+        _response(200, {"ok": 1}),  # and again, after the login
+    ]
+
+    assert await pve.request("GET", "nodes") == {"ok": 1}
+    assert session.post.call_count == 2

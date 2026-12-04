@@ -43,9 +43,9 @@ certificate valid for that address, which per-node certificates are not.
 
 ## When it moves
 
-`failover()` asks the current host `version` before it switches. That is
-the one read every credential may make, and the host answers it itself
-rather than forwarding it — so it separates the two things a failed request
+`failover()` asks the current host `access/ticket` before it switches. Proxmox
+answers that to anyone, and the host answers it itself rather than
+forwarding it — so it separates the two things a failed request
 can mean:
 
 - the host is gone, and another node has to serve the request;
@@ -65,12 +65,16 @@ request has moved on already. Otherwise a burst - and a consumer with
 forty coordinators polls in bursts - would have every request either walk
 one more node or fail for a cycle while the new host answers the probe.
 
-A candidate has to answer `version` too before it counts, and any answer
-counts - a refusal included. Before a password login there is no ticket
-to send, so `401` is what a perfectly healthy host replies; taking that
-for silence left a client that had lost its host unable to log in
-anywhere else. Only a connection that fails, or one that never answers,
-means the host is gone. A probe gets `PROBE_TIMEOUT` or the client's own
+Each host is asked `access/ticket` - the current one whether it is still
+there, a candidate whether it can take over. Proxmox answers that to
+anyone, at once, so the probe carries no credentials: neither the ticket
+nor a token goes to an address nobody has heard from yet, which with
+`verify_ssl` off could be anything that took over a reused address.
+`version` without credentials would do as well, but Proxmox holds every
+`401` back for about three seconds, and a probe ends sooner than that.
+
+Only a Proxmox answer counts: `200` with a JSON body. A web page, another status, a connection that fails or one that
+never answers means the host is not there. A probe gets `PROBE_TIMEOUT` or the client's own
 `timeout`, whichever is shorter: it runs after a request has already
 waited that out, and with a long timeout a cluster of four would otherwise
 spend minutes establishing what it could say in seconds. A client with no

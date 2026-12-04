@@ -476,24 +476,26 @@ class ProxmoxVE:
         self.auth.base_url = self.base_url
 
     async def _answers(self, host: str) -> bool:
-        """Whether `host` answers `version` within the probe timeout.
+        """Whether `host` is a Proxmox API that answers within the probe timeout.
 
-        `version` is the one read every credential may make, and it is
-        answered by the host itself rather than forwarded to another node.
-        The host is asked by its own address and the client left where it
-        is, so the requests running meanwhile are not sent to a host
-        nobody has heard from yet.
+        The host is asked `access/ticket`, which Proxmox answers to anyone,
+        without credentials: the token or the ticket is not sent to an
+        address nobody has heard from yet - with `verify_ssl` off, whatever
+        sits on a reused or stale address would have received it. Asked
+        without credentials, `version` would have done as well, but Proxmox
+        holds every 401 back for about three seconds, and a probe ends
+        sooner than that; `access/ticket` answers at once.
 
-        Any answer counts, a refusal included: a host that says 401 is a
-        host that is there. Before a password login there is no ticket to
-        send, so 401 is exactly what a healthy host replies - counting that
-        as silence left a client that had lost its host unable to log in
-        anywhere else.
+        Only a Proxmox answer counts: 200 with a JSON body. A web page,
+        another status or no answer at all is a host the client does not
+        move to. The host is asked by its own
+        address and the client left where it is, so the requests running
+        meanwhile are not sent to a host nobody has heard from yet.
         """
         try:
             await self._request_once(
                 "GET",
-                "version",
+                "access/ticket",
                 # Never longer than a request itself waits - and never
                 # without a limit: a client with no timeout of its own
                 # would otherwise hold the switch lock for as long as a
@@ -504,14 +506,10 @@ class ProxmoxVE:
                     else PROBE_TIMEOUT
                 ),
                 base_url=self._base_url_of(host),
+                credentials=False,
             )
-        except ProxmoxAPIError as err:
-            _LOGGER.debug("Host %s answered %s; it is there", host, err.status)
-        except ProxmoxAuthError:
-            # 401 comes as its own error since the 401 split; still an answer.
-            _LOGGER.debug("Host %s answered 401; it is there", host)
         except ProxmoxError as err:
-            _LOGGER.debug("Host %s did not answer: %s", host, err)
+            _LOGGER.debug("Host %s did not answer as Proxmox does: %s", host, err)
             return False
         return True
 
@@ -701,21 +699,23 @@ class ProxmoxVE:
         timeout: float | None = None,
         *,
         base_url: str | None = None,
+        credentials: bool = True,
     ) -> Any:
         """One attempt in `timeout` at most, against the current host.
 
-        `base_url` is for asking another host without moving to it.
+        `base_url` is for asking another host without moving to it, and
+        `credentials=False` for asking it without the ticket or the token.
         """
 
         headers: dict[str, str] = {
             "Accept": "application/json",
             "Connection": "keep-alive",
-            **self.auth.get_headers(),
         }
-
-        # Only attach the Cookie header if cookies are present (e.g., Ticket Auth)
-        if cookies := self.auth.get_cookies():
-            headers["Cookie"] = "; ".join([f"{k}={v}" for k, v in cookies.items()])
+        if credentials:
+            headers.update(self.auth.get_headers())
+            # Only attach the Cookie header if cookies are present (e.g., Ticket Auth)
+            if cookies := self.auth.get_cookies():
+                headers["Cookie"] = "; ".join([f"{k}={v}" for k, v in cookies.items()])
 
         request_kwargs: dict[str, Any] = {}
 

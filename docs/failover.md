@@ -148,7 +148,9 @@ the others wait for that and carry on with the new ticket. A login that
 finds nobody is answered from the
 host it was made on, which is not always the host the `401` came from:
 another request may have moved the client in between. A password the next node
-refuses is as final as on the first, and so is a `401` for a token.
+refuses is as final as on the first, and so is a `401` for a token - or
+for a login with a one-time code (`otp`): the code was good for one login,
+and neither a `401` nor a refused renewal sends it again.
 
 A host that is switched off is met in one of two ways, depending on the
 network and on the system the client runs on: as an address with no route,

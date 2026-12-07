@@ -273,8 +273,17 @@ class NodeAptUpdate(DataClassDictMixin):
     items: list[NodeAptUpdateProperty]
 
 
+class _ClusterGuestResource(ProxmoxVEDataClass):
+    """Base for cluster-level guests that Proxmox may list without a name."""
+
+    @classmethod
+    def __pre_deserialize__(cls, d: dict[Any, Any]) -> dict[Any, Any]:
+        """Default the name, which PVE omits for guests on an offline node."""
+        return {**d, "name": d.get("name") or ""}
+
+
 @dataclass(slots=True)
-class ClusterQemuResource(ProxmoxVEDataClass):
+class ClusterQemuResource(_ClusterGuestResource):
     """Represents a QEMU Virtual Machine on Cluster Level."""
 
     id: str
@@ -350,7 +359,7 @@ class QemuStatus(DataClassDictMixin):
 
 
 @dataclass(slots=True)
-class ClusterContainerResource(ProxmoxVEDataClass):
+class ClusterContainerResource(_ClusterGuestResource):
     """Represents an LXC Container on Cluster Level."""
 
     id: str
